@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:ui';
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:flutter_background_service/flutter_background_service.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:http/http.dart' as http;
@@ -152,31 +153,64 @@ Future<void> _pollAndAlert(
     }
 
     if (alertsToRemove.isNotEmpty) {
-      // Remove triggered alerts from the background store
+      final uiRaw = prefs.getStringList(_kUiAlertsKey) ?? [];
+      await prefs.setStringList(
+        _kUiAlertsKey,
+        deactivateFiredRanges(uiRaw, alertsToRemove),
+      );
+
+      // Remove triggered (and disarmed) alerts from the background store.
       alerts.removeWhere((a) => alertsToRemove.contains(a));
       await prefs.setStringList(
         _kAlertsKey,
         alerts.map((a) => json.encode(a.toJson())).toList(),
       );
-
-      // FIX: Also mark triggered alerts as inactive in the UI store so the
-      // AlertsScreen reflects reality after the app is reopened.
-      final triggeredSymbols =
-      alertsToRemove.map((a) => a.symbol.toUpperCase()).toSet();
-      final uiRaw = prefs.getStringList(_kUiAlertsKey) ?? [];
-      final updatedUi = uiRaw.map((s) {
-        final decoded = json.decode(s) as Map<String, dynamic>;
-        final sym = (decoded['symbol'] as String).toUpperCase();
-        if (triggeredSymbols.contains(sym)) {
-          decoded['isActive'] = false;
-        }
-        return json.encode(decoded);
-      }).toList();
-      await prefs.setStringList(_kUiAlertsKey, updatedUi);
     }
   } catch (_) {
     // Silently ignore network errors in background
   }
+}
+
+/// Turns off only the AlertsScreen ranges that fired, given the stored UI
+/// alerts ([uiRaw], JSON strings) and the background alerts that just
+/// triggered ([fired]). Each range was synced as two background alerts (below
+/// minPrice, above maxPrice), so a range fired when one of its two bounds is in
+/// [fired]. Other ranges on the same symbol stay active.
+///
+/// The fired range's other bound is added to [fired] as well, so the caller
+/// removes it from the background store: the range is now off and must not
+/// fire again until the user turns it back on.
+@visibleForTesting
+List<String> deactivateFiredRanges(List<String> uiRaw, List<PriceAlert> fired) {
+  return uiRaw.map((s) {
+    final decoded = json.decode(s) as Map<String, dynamic>;
+    if (decoded['isActive'] != true) return s;
+    final bounds = _rangeBounds(decoded);
+    if (!bounds.any(fired.contains)) return s;
+    decoded['isActive'] = false;
+    for (final b in bounds) {
+      if (!fired.contains(b)) fired.add(b);
+    }
+    return json.encode(decoded);
+  }).toList();
+}
+
+/// The two background alerts an AlertsScreen range is synced as (see
+/// _AlertsScreenState._syncAlertToBackground): below minPrice, above maxPrice.
+List<PriceAlert> _rangeBounds(Map<String, dynamic> uiAlert) {
+  final symbol = uiAlert['symbol'] as String;
+  return [
+    PriceAlert(
+      symbol: symbol,
+      targetPrice: (uiAlert['minPrice'] as num).toDouble(),
+      isAbove: false,
+    ),
+    PriceAlert(
+      symbol: symbol,
+      targetPrice: (uiAlert['maxPrice'] as num).toDouble(),
+      isAbove: true,
+    ),
+  ];
 }
 
 const _cgIds = {
